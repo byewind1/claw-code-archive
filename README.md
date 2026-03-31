@@ -30,6 +30,10 @@ This repository contains the leaked `src/` directory.
 
 ---
 
+## Rust port foundation
+
+A compatibility-first Rust port workspace now lives in [`rust/`](rust/). Start with [`rust/README.md`](rust/README.md) for the current milestone scope, workspace layout, and verification commands.
+
 ## Directory Structure
 
 ```
