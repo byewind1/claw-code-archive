@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "commands"
 version = "0.1.0"
+dependencies = [
+ "runtime",
+]
 
 [[package]]
 name = "compat-harness"
@@ -23,6 +26,7 @@ version = "0.1.0"
 name = "rusty-claude-cli"
 version = "0.1.0"
 dependencies = [
+ "commands",
  "compat-harness",
  "runtime",
 ]
