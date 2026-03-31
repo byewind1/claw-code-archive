@@ -1,56 +1,20 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootstrapPhase {
-    CliEntry,
-    FastPathVersion,
-    StartupProfiler,
-    SystemPromptFastPath,
-    ChromeMcpFastPath,
-    DaemonWorkerFastPath,
-    BridgeFastPath,
-    DaemonFastPath,
-    BackgroundSessionFastPath,
-    TemplateFastPath,
-    EnvironmentRunnerFastPath,
-    MainRuntime,
-}
+mod bootstrap;
+mod conversation;
+mod json;
+mod permissions;
+mod prompt;
+mod session;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootstrapPlan {
-    phases: Vec<BootstrapPhase>,
-}
-
-impl BootstrapPlan {
-    #[must_use]
-    pub fn claude_code_default() -> Self {
-        Self::from_phases(vec![
-            BootstrapPhase::CliEntry,
-            BootstrapPhase::FastPathVersion,
-            BootstrapPhase::StartupProfiler,
-            BootstrapPhase::SystemPromptFastPath,
-            BootstrapPhase::ChromeMcpFastPath,
-            BootstrapPhase::DaemonWorkerFastPath,
-            BootstrapPhase::BridgeFastPath,
-            BootstrapPhase::DaemonFastPath,
-            BootstrapPhase::BackgroundSessionFastPath,
-            BootstrapPhase::TemplateFastPath,
-            BootstrapPhase::EnvironmentRunnerFastPath,
-            BootstrapPhase::MainRuntime,
-        ])
-    }
-
-    #[must_use]
-    pub fn from_phases(phases: Vec<BootstrapPhase>) -> Self {
-        let mut deduped = Vec::new();
-        for phase in phases {
-            if !deduped.contains(&phase) {
-                deduped.push(phase);
-            }
-        }
-        Self { phases: deduped }
-    }
-
-    #[must_use]
-    pub fn phases(&self) -> &[BootstrapPhase] {
-        &self.phases
-    }
-}
+pub use bootstrap::{BootstrapPhase, BootstrapPlan};
+pub use conversation::{
+    ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor,
+    ToolError, ToolExecutor, TurnSummary,
+};
+pub use permissions::{
+    PermissionMode, PermissionOutcome, PermissionPolicy, PermissionPromptDecision,
+    PermissionPrompter, PermissionRequest,
+};
+pub use prompt::{
+    prepend_bullets, SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+};
+pub use session::{ContentBlock, ConversationMessage, MessageRole, Session, SessionError};
