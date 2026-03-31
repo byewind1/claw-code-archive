@@ -68,6 +68,26 @@ impl SlashCommand {
     }
 }
 
+struct SlashCommandHandler {
+    command: SlashCommand,
+    summary: &'static str,
+}
+
+const SLASH_COMMAND_HANDLERS: &[SlashCommandHandler] = &[
+    SlashCommandHandler {
+        command: SlashCommand::Help,
+        summary: "Show command help",
+    },
+    SlashCommandHandler {
+        command: SlashCommand::Status,
+        summary: "Show current session status",
+    },
+    SlashCommandHandler {
+        command: SlashCommand::Compact,
+        summary: "Compact local session history",
+    },
+];
+
 pub struct CliApp {
     config: SessionConfig,
     renderer: TerminalRenderer,
@@ -111,7 +131,7 @@ impl CliApp {
         out: &mut impl Write,
     ) -> io::Result<CommandResult> {
         if let Some(command) = SlashCommand::parse(input) {
-            return self.handle_command(command, out);
+            return self.dispatch_slash_command(command, out);
         }
 
         self.state.turns += 1;
@@ -119,55 +139,74 @@ impl CliApp {
         Ok(CommandResult::Continue)
     }
 
-    fn handle_command(
+    fn dispatch_slash_command(
         &mut self,
         command: SlashCommand,
         out: &mut impl Write,
     ) -> io::Result<CommandResult> {
         match command {
-            SlashCommand::Help => {
-                writeln!(
-                    out,
-                    "Available commands:\n  /help    Show command help\n  /status  Show current session status\n  /compact Compact local session history"
-                )?;
-            }
-            SlashCommand::Status => {
-                writeln!(
-                    out,
-                    "status: turns={} model={} permission-mode={:?} output-format={:?} config={}",
-                    self.state.turns,
-                    self.state.last_model,
-                    self.config.permission_mode,
-                    self.config.output_format,
-                    self.config
-                        .config
-                        .as_ref()
-                        .map_or_else(|| String::from("<none>"), |path| path.display().to_string())
-                )?;
-            }
-            SlashCommand::Compact => {
-                self.state.compacted_messages += self.state.turns;
-                self.state.turns = 0;
-                writeln!(
-                    out,
-                    "Compacted session history into a local summary ({} messages total compacted).",
-                    self.state.compacted_messages
-                )?;
-            }
+            SlashCommand::Help => Self::handle_help(out),
+            SlashCommand::Status => self.handle_status(out),
+            SlashCommand::Compact => self.handle_compact(out),
             SlashCommand::Unknown(name) => {
                 writeln!(out, "Unknown slash command: /{name}")?;
+                Ok(CommandResult::Continue)
             }
         }
+    }
+
+    fn handle_help(out: &mut impl Write) -> io::Result<CommandResult> {
+        writeln!(out, "Available commands:")?;
+        for handler in SLASH_COMMAND_HANDLERS {
+            let name = match handler.command {
+                SlashCommand::Help => "/help",
+                SlashCommand::Status => "/status",
+                SlashCommand::Compact => "/compact",
+                SlashCommand::Unknown(_) => continue,
+            };
+            writeln!(out, "  {name:<9} {}", handler.summary)?;
+        }
+        Ok(CommandResult::Continue)
+    }
+
+    fn handle_status(&mut self, out: &mut impl Write) -> io::Result<CommandResult> {
+        writeln!(
+            out,
+            "status: turns={} model={} permission-mode={:?} output-format={:?} config={}",
+            self.state.turns,
+            self.state.last_model,
+            self.config.permission_mode,
+            self.config.output_format,
+            self.config
+                .config
+                .as_ref()
+                .map_or_else(|| String::from("<none>"), |path| path.display().to_string())
+        )?;
+        Ok(CommandResult::Continue)
+    }
+
+    fn handle_compact(&mut self, out: &mut impl Write) -> io::Result<CommandResult> {
+        self.state.compacted_messages += self.state.turns;
+        self.state.turns = 0;
+        writeln!(
+            out,
+            "Compacted session history into a local summary ({} messages total compacted).",
+            self.state.compacted_messages
+        )?;
         Ok(CommandResult::Continue)
     }
 
     fn render_response(&mut self, input: &str, out: &mut impl Write) -> io::Result<()> {
         let mut spinner = Spinner::new();
-        for _ in 0..3 {
-            spinner.tick("Generating response", out)?;
+        for label in [
+            "Planning response",
+            "Running tool execution",
+            "Rendering markdown output",
+        ] {
+            spinner.tick(label, self.renderer.color_theme(), out)?;
             thread::sleep(Duration::from_millis(24));
         }
-        spinner.finish("Streaming response", out)?;
+        spinner.finish("Streaming response", self.renderer.color_theme(), out)?;
 
         let response = demo_response(input, &self.config);
         match self.config.output_format {
@@ -184,7 +223,7 @@ impl CliApp {
 #[must_use]
 pub fn demo_response(input: &str, config: &SessionConfig) -> String {
     format!(
-        "## Assistant\n\nModel: `{}`  \nPermission mode: `{}`\n\nYou said:\n\n> {}\n\n```rust\nfn main() {{\n    println!(\"streaming from rusty-claude-cli\");\n}}\n```",
+        "## Assistant\n\nModel: `{}`  \nPermission mode: `{}`\n\nYou said:\n\n> {}\n\nThis renderer now supports **bold**, *italic*, inline `code`, and syntax-highlighted blocks:\n\n```rust\nfn main() {{\n    println!(\"streaming from rusty-claude-cli\");\n}}\n```",
         config.model,
         permission_mode_label(config.permission_mode),
         input.trim()
@@ -219,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_compact_commands_update_state() {
+    fn help_status_and_compact_commands_are_wired() {
         let config = SessionConfig {
             model: "claude".into(),
             permission_mode: PermissionMode::WorkspaceWrite,
@@ -230,16 +269,21 @@ mod tests {
         let mut out = Vec::new();
 
         let result = app
-            .handle_submission("hello", &mut out)
-            .expect("submission succeeds");
+            .handle_submission("/help", &mut out)
+            .expect("help succeeds");
         assert_eq!(result, CommandResult::Continue);
 
+        app.handle_submission("hello", &mut out)
+            .expect("submission succeeds");
         app.handle_submission("/status", &mut out)
             .expect("status succeeds");
         app.handle_submission("/compact", &mut out)
             .expect("compact succeeds");
 
         let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("/help"));
+        assert!(output.contains("/status"));
+        assert!(output.contains("/compact"));
         assert!(output.contains("status: turns=1"));
         assert!(output.contains("Compacted session history"));
     }
