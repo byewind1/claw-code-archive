@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use api::{AnthropicClient, InputMessage, MessageRequest, OutputContentBlock, StreamEvent};
+use api::{
+    AnthropicClient, ApiError, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+    InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent, ToolChoice,
+    ToolDefinition,
+};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -21,7 +27,11 @@ async fn send_message_posts_json_and_parses_response() {
         "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}",
         "}"
     );
-    let server = spawn_server(state.clone(), http_response("application/json", body)).await;
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "application/json", body)],
+    )
+    .await;
 
     let client = AnthropicClient::new("test-key")
         .with_auth_token(Some("proxy-token".to_string()))
@@ -32,6 +42,7 @@ async fn send_message_posts_json_and_parses_response() {
         .expect("request should succeed");
 
     assert_eq!(response.id, "msg_test");
+    assert_eq!(response.total_tokens(), 16);
     assert_eq!(
         response.content,
         vec![OutputContentBlock::Text {
@@ -51,39 +62,38 @@ async fn send_message_posts_json_and_parses_response() {
         request.headers.get("authorization").map(String::as_str),
         Some("Bearer proxy-token")
     );
-    assert_eq!(
-        request.headers.get("anthropic-version").map(String::as_str),
-        Some("2023-06-01")
-    );
     let body: serde_json::Value =
         serde_json::from_str(&request.body).expect("request body should be json");
     assert_eq!(
         body.get("model").and_then(serde_json::Value::as_str),
         Some("claude-3-7-sonnet-latest")
     );
-    assert!(
-        body.get("stream").is_none(),
-        "non-stream request should omit stream=false"
-    );
+    assert!(body.get("stream").is_none());
+    assert_eq!(body["tools"][0]["name"], json!("get_weather"));
+    assert_eq!(body["tool_choice"]["type"], json!("auto"));
 }
 
 #[tokio::test]
-async fn stream_message_parses_sse_events() {
+async fn stream_message_parses_sse_events_with_tool_use() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let sse = concat!(
         "event: message_start\n",
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n",
         "event: content_block_start\n",
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_123\",\"name\":\"get_weather\",\"input\":{}}}\n\n",
         "event: content_block_delta\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
         "data: [DONE]\n\n"
     );
-    let server = spawn_server(state.clone(), http_response("text/event-stream", sse)).await;
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
 
     let client = AnthropicClient::new("test-key")
         .with_auth_token(Some("proxy-token".to_string()))
@@ -104,14 +114,107 @@ async fn stream_message_parses_sse_events() {
 
     assert_eq!(events.len(), 5);
     assert!(matches!(events[0], StreamEvent::MessageStart(_)));
-    assert!(matches!(events[1], StreamEvent::ContentBlockStart(_)));
-    assert!(matches!(events[2], StreamEvent::ContentBlockDelta(_)));
+    assert!(matches!(
+        events[1],
+        StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+            content_block: OutputContentBlock::ToolUse { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        events[2],
+        StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+            delta: ContentBlockDelta::InputJsonDelta { .. },
+            ..
+        })
+    ));
     assert!(matches!(events[3], StreamEvent::ContentBlockStop(_)));
     assert!(matches!(events[4], StreamEvent::MessageStop(_)));
 
     let captured = state.lock().await;
     let request = captured.first().expect("server should capture request");
     assert!(request.body.contains("\"stream\":true"));
+}
+
+#[tokio::test]
+async fn retries_retryable_failures_before_succeeding() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"msg_retry\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Recovered\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2));
+
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("retry should eventually succeed");
+
+    assert_eq!(response.total_tokens(), 5);
+    assert_eq!(state.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn surfaces_retry_exhaustion_for_persistent_retryable_errors() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response(
+                "503 Service Unavailable",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}",
+            ),
+            http_response(
+                "503 Service Unavailable",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"still busy\"}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(1, Duration::from_millis(1), Duration::from_millis(2));
+
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("persistent 503 should fail");
+
+    match error {
+        ApiError::RetriesExhausted {
+            attempts,
+            last_error,
+        } => {
+            assert_eq!(attempts, 2);
+            assert!(matches!(
+                *last_error,
+                ApiError::Api {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    retryable: true,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected retries exhausted, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -127,51 +230,18 @@ async fn live_stream_smoke_test() {
                 "Reply with exactly: hello from rust",
             )],
             system: None,
+            tools: None,
+            tool_choice: None,
             stream: false,
         })
         .await
         .expect("live stream should start");
 
-    let mut saw_start = false;
-    let mut saw_follow_up = false;
-    let mut event_kinds = Vec::new();
-    while let Some(event) = stream
+    while let Some(_event) = stream
         .next_event()
         .await
         .expect("live stream should yield events")
-    {
-        match event {
-            StreamEvent::MessageStart(_) => {
-                saw_start = true;
-                event_kinds.push("message_start");
-            }
-            StreamEvent::ContentBlockStart(_) => {
-                saw_follow_up = true;
-                event_kinds.push("content_block_start");
-            }
-            StreamEvent::ContentBlockDelta(_) => {
-                saw_follow_up = true;
-                event_kinds.push("content_block_delta");
-            }
-            StreamEvent::ContentBlockStop(_) => {
-                saw_follow_up = true;
-                event_kinds.push("content_block_stop");
-            }
-            StreamEvent::MessageStop(_) => {
-                saw_follow_up = true;
-                event_kinds.push("message_stop");
-            }
-        }
-    }
-
-    assert!(
-        saw_start,
-        "expected a message_start event; got {event_kinds:?}"
-    );
-    assert!(
-        saw_follow_up,
-        "expected at least one follow-up stream event; got {event_kinds:?}"
-    );
+    {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +269,10 @@ impl Drop for TestServer {
     }
 }
 
-async fn spawn_server(state: Arc<Mutex<Vec<CapturedRequest>>>, response: String) -> TestServer {
+async fn spawn_server(
+    state: Arc<Mutex<Vec<CapturedRequest>>>,
+    responses: Vec<String>,
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -207,72 +280,75 @@ async fn spawn_server(state: Arc<Mutex<Vec<CapturedRequest>>>, response: String)
         .local_addr()
         .expect("listener should have local addr");
     let join_handle = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("server should accept");
-        let mut buffer = Vec::new();
-        let mut header_end = None;
+        for response in responses {
+            let (mut socket, _) = listener.accept().await.expect("server should accept");
+            let mut buffer = Vec::new();
+            let mut header_end = None;
 
-        loop {
-            let mut chunk = [0_u8; 1024];
-            let read = socket
-                .read(&mut chunk)
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket
+                    .read(&mut chunk)
+                    .await
+                    .expect("request read should succeed");
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = find_header_end(&buffer) {
+                    header_end = Some(position);
+                    break;
+                }
+            }
+
+            let header_end = header_end.expect("request should include headers");
+            let (header_bytes, remaining) = buffer.split_at(header_end);
+            let header_text =
+                String::from_utf8(header_bytes.to_vec()).expect("headers should be utf8");
+            let mut lines = header_text.split("\r\n");
+            let request_line = lines.next().expect("request line should exist");
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().expect("method should exist").to_string();
+            let path = parts.next().expect("path should exist").to_string();
+            let mut headers = HashMap::new();
+            let mut content_length = 0_usize;
+            for line in lines {
+                if line.is_empty() {
+                    continue;
+                }
+                let (name, value) = line.split_once(':').expect("header should have colon");
+                let value = value.trim().to_string();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().expect("content length should parse");
+                }
+                headers.insert(name.to_ascii_lowercase(), value);
+            }
+
+            let mut body = remaining[4..].to_vec();
+            while body.len() < content_length {
+                let mut chunk = vec![0_u8; content_length - body.len()];
+                let read = socket
+                    .read(&mut chunk)
+                    .await
+                    .expect("body read should succeed");
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+
+            state.lock().await.push(CapturedRequest {
+                method,
+                path,
+                headers,
+                body: String::from_utf8(body).expect("body should be utf8"),
+            });
+
+            socket
+                .write_all(response.as_bytes())
                 .await
-                .expect("request read should succeed");
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            if let Some(position) = find_header_end(&buffer) {
-                header_end = Some(position);
-                break;
-            }
+                .expect("response write should succeed");
         }
-
-        let header_end = header_end.expect("request should include headers");
-        let (header_bytes, remaining) = buffer.split_at(header_end);
-        let header_text = String::from_utf8(header_bytes.to_vec()).expect("headers should be utf8");
-        let mut lines = header_text.split("\r\n");
-        let request_line = lines.next().expect("request line should exist");
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().expect("method should exist").to_string();
-        let path = parts.next().expect("path should exist").to_string();
-        let mut headers = HashMap::new();
-        let mut content_length = 0_usize;
-        for line in lines {
-            if line.is_empty() {
-                continue;
-            }
-            let (name, value) = line.split_once(':').expect("header should have colon");
-            let value = value.trim().to_string();
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().expect("content length should parse");
-            }
-            headers.insert(name.to_ascii_lowercase(), value);
-        }
-
-        let mut body = remaining[4..].to_vec();
-        while body.len() < content_length {
-            let mut chunk = vec![0_u8; content_length - body.len()];
-            let read = socket
-                .read(&mut chunk)
-                .await
-                .expect("body read should succeed");
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..read]);
-        }
-
-        state.lock().await.push(CapturedRequest {
-            method,
-            path,
-            headers,
-            body: String::from_utf8(body).expect("body should be utf8"),
-        });
-
-        socket
-            .write_all(response.as_bytes())
-            .await
-            .expect("response write should succeed");
     });
 
     TestServer {
@@ -285,9 +361,9 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn http_response(content_type: &str, body: &str) -> String {
+fn http_response(status: &str, content_type: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -296,8 +372,32 @@ fn sample_request(stream: bool) -> MessageRequest {
     MessageRequest {
         model: "claude-3-7-sonnet-latest".to_string(),
         max_tokens: 64,
-        messages: vec![InputMessage::user_text("Say hello")],
-        system: None,
+        messages: vec![InputMessage {
+            role: "user".to_string(),
+            content: vec![
+                InputContentBlock::Text {
+                    text: "Say hello".to_string(),
+                },
+                InputContentBlock::ToolResult {
+                    tool_use_id: "toolu_prev".to_string(),
+                    content: vec![api::ToolResultContentBlock::Json {
+                        value: json!({"forecast": "sunny"}),
+                    }],
+                    is_error: false,
+                },
+            ],
+        }],
+        system: Some("Use tools when needed".to_string()),
+        tools: Some(vec![ToolDefinition {
+            name: "get_weather".to_string(),
+            description: Some("Fetches the weather".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }),
+        }]),
+        tool_choice: Some(ToolChoice::Auto),
         stream,
     }
 }

@@ -9,5 +9,6 @@ pub use sse::{parse_frame, SseParser};
 pub use types::{
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
     InputContentBlock, InputMessage, MessageRequest, MessageResponse, MessageStartEvent,
-    MessageStopEvent, OutputContentBlock, StreamEvent, Usage,
+    MessageStopEvent, OutputContentBlock, StreamEvent, ToolChoice, ToolDefinition,
+    ToolResultContentBlock, Usage,
 };
