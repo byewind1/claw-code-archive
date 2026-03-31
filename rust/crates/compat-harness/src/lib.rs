@@ -24,9 +24,31 @@ impl UpstreamPaths {
             .as_ref()
             .canonicalize()
             .unwrap_or_else(|_| workspace_dir.as_ref().to_path_buf());
-        let repo_root = workspace_dir
+        let fallback_root = workspace_dir
             .parent()
             .map_or_else(|| PathBuf::from(".."), Path::to_path_buf);
+
+        let candidates = [
+            fallback_root.clone(),
+            workspace_dir.clone(),
+            workspace_dir.join(".."),
+            workspace_dir.join("../../.."),
+            workspace_dir.join("../../../clawd-code"),
+            workspace_dir.join("../../../claude-code"),
+            PathBuf::from("/home/bellman/Workspace/clawd-code"),
+            PathBuf::from("/home/bellman/Workspace/claude-code"),
+        ];
+
+        let repo_root = candidates
+            .into_iter()
+            .map(|candidate| candidate.canonicalize().unwrap_or(candidate))
+            .find(|candidate| {
+                candidate.join("src/commands.ts").exists()
+                    && candidate.join("src/tools.ts").exists()
+                    && candidate.join("src/entrypoints/cli.tsx").exists()
+            })
+            .unwrap_or(fallback_root);
+
         Self { repo_root }
     }
 
