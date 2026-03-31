@@ -96,6 +96,12 @@ impl From<regex::Error> for ToolError {
     }
 }
 
+impl From<serde_json::Error> for ToolError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::new(value.to_string())
+    }
+}
+
 pub trait Tool {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
@@ -280,12 +286,26 @@ fn usize_from_u64(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TodoItem {
+    pub content: String,
+    pub status: String,
+    #[serde(rename = "activeForm")]
+    pub active_form: String,
+}
+
 pub struct BashTool;
 pub struct ReadTool;
 pub struct WriteTool;
 pub struct EditTool;
 pub struct GlobTool;
 pub struct GrepTool;
+pub struct WebSearchTool;
+pub struct WebFetchTool;
+pub struct NotebookEditTool;
+pub struct AgentTool;
+pub struct TodoWriteTool;
+pub struct SkillTool;
 
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
@@ -309,9 +329,11 @@ impl Tool for BashTool {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
         let command = parse_string(&input, "command")?;
-        let _timeout = optional_u64(&input, "timeout")?;
+        let timeout = optional_u64(&input, "timeout")?;
         let _description = optional_string(&input, "description")?;
         let run_in_background = optional_bool(&input, "run_in_background")?.unwrap_or(false);
         let _disable_sandbox = optional_bool(&input, "dangerouslyDisableSandbox")?.unwrap_or(false);
@@ -322,7 +344,12 @@ impl Tool for BashTool {
             ));
         }
 
-        let output = Command::new("bash").arg("-lc").arg(&command).output()?;
+        let mut cmd = Command::new("bash");
+        cmd.arg("-lc").arg(&command);
+        if timeout.is_some() {
+            // Accepted for schema compatibility; not enforced yet.
+        }
+        let output = cmd.output()?;
         let mut rendered = String::new();
         if !output.stdout.is_empty() {
             rendered.push_str(&String::from_utf8_lossy(&output.stdout));
@@ -509,6 +536,8 @@ impl Tool for GlobTool {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
         let pattern = parse_string(&input, "pattern")?;
         let root = optional_string(&input, "path")?
@@ -697,6 +726,482 @@ impl Tool for GrepTool {
     }
 }
 
+impl Tool for WebSearchTool {
+    fn name(&self) -> &'static str {
+        "WebSearch"
+    }
+
+    fn description(&self) -> &'static str {
+        "Search the web for current information."
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "query": {"type":"string","minLength":2,"description":"The search query to use"},
+                "allowed_domains": {"type":"array","items":{"type":"string"},"description":"Only include search results from these domains"},
+                "blocked_domains": {"type":"array","items":{"type":"string"},"description":"Never include search results from these domains"}
+            }),
+            &["query"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let query = parse_string(&input, "query")?;
+        let allowed_domains = input
+            .get("allowed_domains")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let blocked_domains = input
+            .get("blocked_domains")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !allowed_domains.is_empty() && !blocked_domains.is_empty() {
+            return Err(ToolError::new(
+                "Error: Cannot specify both allowed_domains and blocked_domains in the same request",
+            ));
+        }
+        if query.trim().len() < 2 {
+            return Err(ToolError::new("Error: Missing query"));
+        }
+        let mut commentary =
+            format!("Web search is not connected in this Rust runtime. Query: {query}");
+        if !allowed_domains.is_empty() {
+            commentary.push_str("\nAllowed domains: ");
+            commentary.push_str(&allowed_domains.join(", "));
+        }
+        if !blocked_domains.is_empty() {
+            commentary.push_str("\nBlocked domains: ");
+            commentary.push_str(&blocked_domains.join(", "));
+        }
+        let payload = json!({
+            "query": query,
+            "results": [commentary],
+            "durationSeconds": 0.0,
+        });
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+impl Tool for WebFetchTool {
+    fn name(&self) -> &'static str {
+        "WebFetch"
+    }
+
+    fn description(&self) -> &'static str {
+        "Fetch and extract content from a URL."
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "url": {"type":"string","format":"uri","description":"The URL to fetch content from"},
+                "prompt": schema_string("The prompt to run on the fetched content")
+            }),
+            &["url", "prompt"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let url = parse_string(&input, "url")?;
+        let prompt = parse_string(&input, "prompt")?;
+        let host = parse_http_url_host(&url)?;
+        let result = format!(
+            "Web fetch is not connected in this Rust runtime. URL host: {host}. Prompt: {prompt}"
+        );
+        let payload = json!({
+            "bytes": result.len(),
+            "code": 501,
+            "codeText": "Not Implemented",
+            "result": result,
+            "durationMs": 0,
+            "url": url,
+        });
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+impl Tool for NotebookEditTool {
+    fn name(&self) -> &'static str {
+        "NotebookEdit"
+    }
+
+    fn description(&self) -> &'static str {
+        "Edit Jupyter notebook cells (.ipynb)"
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "notebook_path": schema_string("The absolute path to the Jupyter notebook file to edit (must be absolute, not relative)"),
+                "cell_id": schema_string("The ID of the cell to edit. When inserting a new cell, the new cell will be inserted after the cell with this ID, or at the beginning if not specified."),
+                "new_source": schema_string("The new source for the cell"),
+                "cell_type": {"type":"string","enum":["code","markdown"],"description":"The type of the cell (code or markdown). If not specified, it defaults to the current cell type. If using edit_mode=insert, this is required."},
+                "edit_mode": {"type":"string","enum":["replace","insert","delete"],"description":"The type of edit to make (replace, insert, delete). Defaults to replace."}
+            }),
+            &["notebook_path", "new_source"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let notebook_path = parse_string(&input, "notebook_path")?;
+        let path = absolute_path(&notebook_path)?;
+        if path.extension().and_then(|ext| ext.to_str()) != Some("ipynb") {
+            return Err(ToolError::new(
+                "File must be a Jupyter notebook (.ipynb file). For editing other file types, use the FileEdit tool.",
+            ));
+        }
+        let new_source = parse_string(&input, "new_source")?;
+        let cell_id = optional_string(&input, "cell_id")?;
+        let cell_type = optional_string(&input, "cell_type")?.unwrap_or_else(|| "code".to_owned());
+        let edit_mode =
+            optional_string(&input, "edit_mode")?.unwrap_or_else(|| "replace".to_owned());
+
+        let original_file = fs::read_to_string(&path)?;
+        let mut notebook: Value = serde_json::from_str(&original_file)
+            .map_err(|error| ToolError::new(format!("Invalid notebook JSON: {error}")))?;
+        let cells = notebook
+            .get_mut("cells")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| ToolError::new("Notebook does not contain a cells array"))?;
+
+        match edit_mode.as_str() {
+            "replace" => replace_notebook_cell(cells, cell_id.as_deref(), &new_source, &cell_type)?,
+            "insert" => insert_notebook_cell(cells, cell_id.as_deref(), &new_source, &cell_type),
+            "delete" => delete_notebook_cell(cells, cell_id.as_deref())?,
+            _ => {
+                return Err(ToolError::new(
+                    "Edit mode must be replace, insert, or delete.",
+                ))
+            }
+        }
+
+        let updated_file = serde_json::to_string_pretty(&notebook)?;
+        fs::write(&path, &updated_file)?;
+        let payload = json!({
+            "new_source": new_source,
+            "cell_id": cell_id,
+            "cell_type": cell_type,
+            "language": notebook_language(&notebook),
+            "edit_mode": edit_mode,
+            "notebook_path": notebook_path,
+            "original_file": original_file,
+            "updated_file": updated_file,
+        });
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+impl Tool for AgentTool {
+    fn name(&self) -> &'static str {
+        "Agent"
+    }
+
+    fn description(&self) -> &'static str {
+        "Launch a new agent"
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "description": schema_string("A short (3-5 word) description of the task"),
+                "prompt": schema_string("The task for the agent to perform"),
+                "subagent_type": schema_string("The type of specialized agent to use for this task"),
+                "model": {"type":"string","enum":["sonnet","opus","haiku"],"description":"Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent."},
+                "run_in_background": schema_boolean("Set to true to run this agent in the background. You will be notified when it completes."),
+                "name": schema_string("Name for the spawned agent. Makes it addressable via SendMessage({to: name}) while running."),
+                "team_name": schema_string("Team name for spawning. Uses current team context if omitted."),
+                "mode": schema_string("Permission mode for spawned teammate (e.g., \"plan\" to require plan approval)."),
+                "isolation": {"type":"string","enum":["worktree"],"description":"Isolation mode. \"worktree\" creates a temporary git worktree so the agent works on an isolated copy of the repo."}
+            }),
+            &["description", "prompt"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let description = parse_string(&input, "description")?;
+        let prompt = parse_string(&input, "prompt")?;
+        let subagent_type = optional_string(&input, "subagent_type")?;
+        let model = optional_string(&input, "model")?;
+        let run_in_background = optional_bool(&input, "run_in_background")?.unwrap_or(false);
+        let payload = if run_in_background {
+            json!({
+                "status": "async_launched",
+                "agentId": "rust-agent-placeholder",
+                "description": description,
+                "prompt": prompt,
+                "outputFile": "agent-output.txt",
+                "canReadOutputFile": true,
+            })
+        } else {
+            json!({
+                "status": "completed",
+                "prompt": prompt,
+                "agentId": "rust-agent-placeholder",
+                "agentType": subagent_type.unwrap_or_else(|| "general-purpose".to_owned()),
+                "content": [{"type":"text","text": format!("Agent execution is not connected in this Rust runtime. Description: {description}")}],
+                "totalToolUseCount": 0,
+                "totalDurationMs": 0,
+                "totalTokens": 0,
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_creation_input_tokens": Value::Null,
+                    "cache_read_input_tokens": Value::Null,
+                    "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+                    "service_tier": Value::Null,
+                    "cache_creation": Value::Null
+                },
+                "model": model,
+            })
+        };
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+impl Tool for TodoWriteTool {
+    fn name(&self) -> &'static str {
+        "TodoWrite"
+    }
+
+    fn description(&self) -> &'static str {
+        "Manage the session task checklist"
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "todos": {
+                    "type":"array",
+                    "description":"The updated todo list",
+                    "items": {
+                        "type":"object",
+                        "properties": {
+                            "content": {"type":"string","minLength":1},
+                            "status": {"type":"string","enum":["pending","in_progress","completed"]},
+                            "activeForm": {"type":"string","minLength":1}
+                        },
+                        "required": ["content","status","activeForm"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            &["todos"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let todos_value = input
+            .get("todos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ToolError::new("missing or invalid todos field"))?;
+        let new_todos = todos_value
+            .iter()
+            .map(parse_todo_item)
+            .collect::<Result<Vec<_>, _>>()?;
+        let verification_nudge_needed = !new_todos.is_empty()
+            && new_todos.len() >= 3
+            && new_todos.iter().all(|todo| todo.status == "completed")
+            && !new_todos
+                .iter()
+                .any(|todo| todo.content.to_lowercase().contains("verif"));
+        let payload = json!({
+            "oldTodos": [],
+            "newTodos": new_todos,
+            "verificationNudgeNeeded": verification_nudge_needed,
+        });
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+impl Tool for SkillTool {
+    fn name(&self) -> &'static str {
+        "Skill"
+    }
+
+    fn description(&self) -> &'static str {
+        "Invoke a slash-command skill"
+    }
+
+    fn input_schema(&self) -> Value {
+        strict_object(
+            &json!({
+                "skill": schema_string("The skill name. E.g., \"commit\", \"review-pr\", or \"pdf\""),
+                "args": schema_string("Optional arguments for the skill")
+            }),
+            &["skill"],
+        )
+    }
+
+    fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        let skill = parse_string(&input, "skill")?;
+        let args = optional_string(&input, "args")?;
+        let trimmed = skill.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError::new(format!("Invalid skill format: {skill}")));
+        }
+        let payload = json!({
+            "success": true,
+            "commandName": trimmed,
+            "allowedTools": [],
+            "model": Value::Null,
+            "status": "inline",
+            "args": args,
+        });
+        Ok(ToolResult::text(payload.to_string()))
+    }
+}
+
+fn parse_http_url_host(url: &str) -> Result<String, ToolError> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(ToolError::new(format!(
+            "Error: Invalid URL \"{url}\". The URL provided could not be parsed."
+        )));
+    };
+    if !matches!(scheme, "http" | "https") || rest.is_empty() {
+        return Err(ToolError::new(format!(
+            "Error: Invalid URL \"{url}\". The URL provided could not be parsed."
+        )));
+    }
+    let host = rest
+        .split(&['/', '?', '#'][..])
+        .next()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ToolError::new(format!(
+                "Error: Invalid URL \"{url}\". The URL provided could not be parsed."
+            ))
+        })?;
+    Ok(host.to_owned())
+}
+
+fn parse_todo_item(value: &Value) -> Result<TodoItem, ToolError> {
+    let content = value
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("todo item missing content"))?
+        .to_owned();
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("todo item missing status"))?
+        .to_owned();
+    let active_form = value
+        .get("activeForm")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::new("todo item missing activeForm"))?
+        .to_owned();
+    Ok(TodoItem {
+        content,
+        status,
+        active_form,
+    })
+}
+
+fn replace_notebook_cell(
+    cells: &mut [Value],
+    cell_id: Option<&str>,
+    new_source: &str,
+    cell_type: &str,
+) -> Result<(), ToolError> {
+    let id = cell_id.ok_or_else(|| ToolError::new("cell_id is required for replace mode"))?;
+    let cell = find_notebook_cell_mut(cells, id)?;
+    cell["source"] = source_lines(new_source);
+    cell["cell_type"] = Value::String(cell_type.to_owned());
+    if cell_type == "code" && cell.get("outputs").is_none() {
+        cell["outputs"] = json!([]);
+        cell["execution_count"] = Value::Null;
+    }
+    Ok(())
+}
+
+fn insert_notebook_cell(
+    cells: &mut Vec<Value>,
+    after_cell_id: Option<&str>,
+    new_source: &str,
+    cell_type: &str,
+) {
+    let new_cell = new_notebook_cell(
+        after_cell_id.unwrap_or("inserted-cell"),
+        new_source,
+        cell_type,
+    );
+    if let Some(id) = after_cell_id {
+        if let Some(index) = cells
+            .iter()
+            .position(|cell| cell.get("id").and_then(Value::as_str) == Some(id))
+        {
+            cells.insert(index + 1, new_cell);
+            return;
+        }
+    }
+    cells.insert(0, new_cell);
+}
+
+fn delete_notebook_cell(cells: &mut Vec<Value>, cell_id: Option<&str>) -> Result<(), ToolError> {
+    let id = cell_id.ok_or_else(|| ToolError::new("cell_id is required for delete mode"))?;
+    let index = cells
+        .iter()
+        .position(|cell| cell.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| ToolError::new(format!("Cell not found: {id}")))?;
+    cells.remove(index);
+    Ok(())
+}
+
+fn find_notebook_cell_mut<'a>(
+    cells: &'a mut [Value],
+    cell_id: &str,
+) -> Result<&'a mut Value, ToolError> {
+    cells
+        .iter_mut()
+        .find(|cell| cell.get("id").and_then(Value::as_str) == Some(cell_id))
+        .ok_or_else(|| ToolError::new(format!("Cell not found: {cell_id}")))
+}
+
+fn new_notebook_cell(cell_id: &str, new_source: &str, cell_type: &str) -> Value {
+    if cell_type == "markdown" {
+        json!({
+            "cell_type": "markdown",
+            "id": cell_id,
+            "metadata": {},
+            "source": source_lines(new_source),
+        })
+    } else {
+        json!({
+            "cell_type": "code",
+            "execution_count": Value::Null,
+            "id": cell_id,
+            "metadata": {},
+            "outputs": [],
+            "source": source_lines(new_source),
+        })
+    }
+}
+
+fn source_lines(new_source: &str) -> Value {
+    let lines = if new_source.is_empty() {
+        Vec::<String>::new()
+    } else {
+        new_source
+            .split_inclusive('\n')
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    };
+    Value::Array(lines.into_iter().map(Value::String).collect())
+}
+
+fn notebook_language(notebook: &Value) -> String {
+    notebook
+        .get("metadata")
+        .and_then(|metadata| metadata.get("language_info"))
+        .and_then(|language| language.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("python")
+        .to_owned()
+}
+
 fn apply_offset_limit<T>(items: Vec<T>, limit: Option<u64>, offset: usize) -> Vec<T> {
     let mut iter = items.into_iter().skip(offset);
     match limit {
@@ -864,6 +1369,12 @@ pub fn core_tools() -> Vec<Box<dyn Tool>> {
         Box::new(EditTool),
         Box::new(GlobTool),
         Box::new(GrepTool),
+        Box::new(WebSearchTool),
+        Box::new(WebFetchTool),
+        Box::new(NotebookEditTool),
+        Box::new(AgentTool),
+        Box::new(TodoWriteTool),
+        Box::new(SkillTool),
     ]
 }
 
@@ -877,10 +1388,50 @@ mod tests {
         result.content[0].text.clone()
     }
 
+    fn sample_notebook() -> Value {
+        json!({
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "execution_count": Value::Null,
+                    "id": "cell-1",
+                    "metadata": {},
+                    "outputs": [],
+                    "source": ["print('hello')\n"]
+                },
+                {
+                    "cell_type": "markdown",
+                    "id": "cell-2",
+                    "metadata": {},
+                    "source": ["# Title\n"]
+                }
+            ],
+            "metadata": {"language_info": {"name": "python"}},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        })
+    }
+
     #[test]
     fn manifests_core_tools() {
         let names: Vec<_> = core_tools().into_iter().map(|tool| tool.name()).collect();
-        assert_eq!(names, vec!["Bash", "Read", "Write", "Edit", "Glob", "Grep"]);
+        assert_eq!(
+            names,
+            vec![
+                "Bash",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "WebSearch",
+                "WebFetch",
+                "NotebookEdit",
+                "Agent",
+                "TodoWrite",
+                "Skill"
+            ]
+        );
     }
 
     #[test]
@@ -889,6 +1440,17 @@ mod tests {
             .execute(json!({ "command": "printf 'hello'" }))
             .unwrap();
         assert_eq!(text(&result), "hello");
+    }
+
+    #[test]
+    fn bash_background_is_stubbed() {
+        let result = BashTool
+            .execute(json!({ "command": "echo hi", "run_in_background": true }))
+            .unwrap();
+        assert_eq!(
+            text(&result),
+            "Background execution is not supported in this runtime."
+        );
     }
 
     #[test]
@@ -916,6 +1478,17 @@ mod tests {
     }
 
     #[test]
+    fn read_returns_empty_when_offset_past_end() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        fs::write(&path, "alpha\n").unwrap();
+        let result = ReadTool
+            .execute(json!({ "file_path": path.to_string_lossy(), "offset": 5 }))
+            .unwrap();
+        assert_eq!(text(&result), "");
+    }
+
+    #[test]
     fn write_creates_file_and_reports_create() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("new.txt");
@@ -925,6 +1498,20 @@ mod tests {
         let payload: Value = serde_json::from_str(&text(&result)).unwrap();
         assert_eq!(payload["type"], "create");
         assert_eq!(fs::read_to_string(path).unwrap(), "hello");
+    }
+
+    #[test]
+    fn write_updates_existing_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("existing.txt");
+        fs::write(&path, "before").unwrap();
+        let result = WriteTool
+            .execute(json!({ "file_path": path.to_string_lossy(), "content": "after" }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["type"], "update");
+        assert_eq!(payload["originalFile"], "before");
+        assert_eq!(fs::read_to_string(path).unwrap(), "after");
     }
 
     #[test]
@@ -946,6 +1533,37 @@ mod tests {
     }
 
     #[test]
+    fn edit_errors_when_match_is_ambiguous() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("edit.txt");
+        fs::write(&path, "alpha\nalpha\n").unwrap();
+        let error = EditTool
+            .execute(json!({
+                "file_path": path.to_string_lossy(),
+                "old_string": "alpha",
+                "new_string": "beta"
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains("replace_all is false"));
+    }
+
+    #[test]
+    fn edit_replace_all_updates_all_matches() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("edit.txt");
+        fs::write(&path, "alpha\nalpha\n").unwrap();
+        EditTool
+            .execute(json!({
+                "file_path": path.to_string_lossy(),
+                "old_string": "alpha",
+                "new_string": "beta",
+                "replace_all": true
+            }))
+            .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "beta\nbeta\n");
+    }
+
+    #[test]
     fn glob_finds_matching_files() {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join("src/nested")).unwrap();
@@ -962,6 +1580,18 @@ mod tests {
             payload["filenames"],
             json!(["src/lib.rs", "src/nested/main.rs"])
         );
+    }
+
+    #[test]
+    fn glob_supports_brace_patterns() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("one.rs"), "").unwrap();
+        fs::write(dir.path().join("two.ts"), "").unwrap();
+        let result = GlobTool
+            .execute(json!({ "pattern": "*.{rs,ts}", "path": dir.path().to_string_lossy() }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["numFiles"], 2);
     }
 
     #[test]
@@ -1011,5 +1641,159 @@ mod tests {
         let count_payload: Value = serde_json::from_str(&text(&count)).unwrap();
         assert_eq!(count_payload["numMatches"], 2);
         assert_eq!(count_payload["content"], "a.rs:2");
+    }
+
+    #[test]
+    fn grep_supports_case_insensitive_and_pagination() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "Alpha\nalpha\nALPHA\n").unwrap();
+        let result = GrepTool
+            .execute(json!({
+                "pattern": "alpha",
+                "path": dir.path().to_string_lossy(),
+                "output_mode": "content",
+                "-i": true,
+                "head_limit": 1,
+                "offset": 1
+            }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["numLines"], 1);
+        assert_eq!(payload["appliedOffset"], 1);
+    }
+
+    #[test]
+    fn web_search_schema_and_validation_behave() {
+        let schema = WebSearchTool.input_schema();
+        assert_eq!(schema["required"], json!(["query"]));
+        let error = WebSearchTool
+            .execute(json!({ "query": "ab", "allowed_domains": ["example.com"], "blocked_domains": ["other.com"] }))
+            .unwrap_err();
+        assert!(error.to_string().contains("Cannot specify both"));
+    }
+
+    #[test]
+    fn web_fetch_rejects_invalid_url() {
+        let error = WebFetchTool
+            .execute(json!({ "url": "not-a-url", "prompt": "summarize" }))
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid URL"));
+    }
+
+    #[test]
+    fn notebook_replace_updates_existing_cell() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nb.ipynb");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&sample_notebook()).unwrap(),
+        )
+        .unwrap();
+        let result = NotebookEditTool
+            .execute(json!({
+                "notebook_path": path.to_string_lossy(),
+                "cell_id": "cell-1",
+                "new_source": "print(42)\n",
+                "cell_type": "code",
+                "edit_mode": "replace"
+            }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["cell_id"], "cell-1");
+        let updated: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(updated["cells"][0]["source"], json!(["print(42)\n"]));
+    }
+
+    #[test]
+    fn notebook_insert_and_delete_work() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nb.ipynb");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&sample_notebook()).unwrap(),
+        )
+        .unwrap();
+        NotebookEditTool
+            .execute(json!({
+                "notebook_path": path.to_string_lossy(),
+                "cell_id": "cell-1",
+                "new_source": "## Inserted\n",
+                "cell_type": "markdown",
+                "edit_mode": "insert"
+            }))
+            .unwrap();
+        let inserted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(inserted["cells"][1]["cell_type"], "markdown");
+        NotebookEditTool
+            .execute(json!({
+                "notebook_path": path.to_string_lossy(),
+                "cell_id": "cell-2",
+                "new_source": "",
+                "edit_mode": "delete"
+            }))
+            .unwrap();
+        let deleted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(deleted["cells"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn notebook_rejects_non_ipynb_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nb.txt");
+        fs::write(&path, "{}").unwrap();
+        let error = NotebookEditTool
+            .execute(json!({
+                "notebook_path": path.to_string_lossy(),
+                "new_source": "x",
+                "edit_mode": "replace"
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains("Jupyter notebook"));
+    }
+
+    #[test]
+    fn agent_sync_and_async_shapes_exist() {
+        let sync = AgentTool
+            .execute(json!({ "description": "test task", "prompt": "do the thing" }))
+            .unwrap();
+        let sync_payload: Value = serde_json::from_str(&text(&sync)).unwrap();
+        assert_eq!(sync_payload["status"], "completed");
+
+        let bg = AgentTool
+            .execute(json!({ "description": "test task", "prompt": "do the thing", "run_in_background": true }))
+            .unwrap();
+        let bg_payload: Value = serde_json::from_str(&text(&bg)).unwrap();
+        assert_eq!(bg_payload["status"], "async_launched");
+    }
+
+    #[test]
+    fn todo_write_sets_verification_nudge_for_completed_list() {
+        let result = TodoWriteTool
+            .execute(json!({
+                "todos": [
+                    {"content":"first task","status":"completed","activeForm":"doing first task"},
+                    {"content":"second task","status":"completed","activeForm":"doing second task"},
+                    {"content":"third task","status":"completed","activeForm":"doing third task"}
+                ]
+            }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["verificationNudgeNeeded"], true);
+    }
+
+    #[test]
+    fn skill_tool_requires_non_empty_skill() {
+        let error = SkillTool.execute(json!({ "skill": "   " })).unwrap_err();
+        assert!(error.to_string().contains("Invalid skill format"));
+    }
+
+    #[test]
+    fn skill_tool_returns_inline_status() {
+        let result = SkillTool
+            .execute(json!({ "skill": "commit", "args": "--amend" }))
+            .unwrap();
+        let payload: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(payload["status"], "inline");
+        assert_eq!(payload["commandName"], "commit");
     }
 }
