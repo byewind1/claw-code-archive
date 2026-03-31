@@ -11,7 +11,7 @@ use clap::Parser;
 use compat_harness::{extract_manifest, UpstreamPaths};
 use runtime::BootstrapPlan;
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
 
     let result = match &cli.command {
@@ -22,11 +22,11 @@ fn main() {
         }
         Some(Command::Prompt { prompt }) => {
             let joined = prompt.join(" ");
-            let mut app = CliApp::new(build_session_config(&cli));
+            let mut app = CliApp::new(build_session_config(&cli)).map_err(std::io::Error::other)?;
             app.run_prompt(&joined, &mut std::io::stdout())
         }
         None => {
-            let mut app = CliApp::new(build_session_config(&cli));
+            let mut app = CliApp::new(build_session_config(&cli)).map_err(std::io::Error::other)?;
             app.run_repl()
         }
     };
@@ -35,6 +35,8 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+
+    Ok(())
 }
 
 fn build_session_config(cli: &Cli) -> SessionConfig {
