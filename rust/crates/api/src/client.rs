@@ -9,6 +9,8 @@ use crate::types::{MessageRequest, MessageResponse, StreamEvent};
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const REQUEST_ID_HEADER: &str = "request-id";
+const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -83,10 +85,15 @@ impl AnthropicClient {
             ..request.clone()
         };
         let response = self.send_with_retry(&request).await?;
-        response
+        let request_id = request_id_from_headers(response.headers());
+        let mut response = response
             .json::<MessageResponse>()
             .await
-            .map_err(ApiError::from)
+            .map_err(ApiError::from)?;
+        if response.request_id.is_none() {
+            response.request_id = request_id;
+        }
+        Ok(response)
     }
 
     pub async fn stream_message(
@@ -97,6 +104,7 @@ impl AnthropicClient {
             .send_with_retry(&request.clone().with_streaming())
             .await?;
         Ok(MessageStream {
+            request_id: request_id_from_headers(response.headers()),
             response,
             parser: SseParser::new(),
             pending: VecDeque::new(),
@@ -190,8 +198,17 @@ fn read_api_key(
     }
 }
 
+fn request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(REQUEST_ID_HEADER)
+        .or_else(|| headers.get(ALT_REQUEST_ID_HEADER))
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+}
+
 #[derive(Debug)]
 pub struct MessageStream {
+    request_id: Option<String>,
     response: reqwest::Response,
     parser: SseParser,
     pending: VecDeque<StreamEvent>,
@@ -199,6 +216,11 @@ pub struct MessageStream {
 }
 
 impl MessageStream {
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         loop {
             if let Some(event) = self.pending.pop_front() {
@@ -268,6 +290,8 @@ struct AnthropicErrorBody {
 #[cfg(test)]
 mod tests {
     use std::env::VarError;
+
+    use super::{ALT_REQUEST_ID_HEADER, REQUEST_ID_HEADER};
     use std::time::Duration;
 
     use crate::types::{ContentBlockDelta, MessageRequest};
@@ -349,5 +373,25 @@ mod tests {
         let decoded: ContentBlockDelta =
             serde_json::from_str(&encoded).expect("delta should deserialize");
         assert_eq!(decoded, delta);
+    }
+
+    #[test]
+    fn request_id_uses_primary_or_fallback_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(REQUEST_ID_HEADER, "req_primary".parse().expect("header"));
+        assert_eq!(
+            super::request_id_from_headers(&headers).as_deref(),
+            Some("req_primary")
+        );
+
+        headers.clear();
+        headers.insert(
+            ALT_REQUEST_ID_HEADER,
+            "req_fallback".parse().expect("header"),
+        );
+        assert_eq!(
+            super::request_id_from_headers(&headers).as_deref(),
+            Some("req_fallback")
+        );
     }
 }

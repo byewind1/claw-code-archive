@@ -108,6 +108,8 @@ pub struct MessageResponse {
     #[serde(default)]
     pub stop_sequence: Option<String>,
     pub usage: Usage,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 impl MessageResponse {
@@ -149,6 +151,20 @@ pub struct MessageStartEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageDeltaEvent {
+    pub delta: MessageDelta,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDelta {
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub stop_sequence: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentBlockStartEvent {
     pub index: u32,
     pub content_block: OutputContentBlock,
@@ -179,6 +195,7 @@ pub struct MessageStopEvent {}
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     MessageStart(MessageStartEvent),
+    MessageDelta(MessageDeltaEvent),
     ContentBlockStart(ContentBlockStartEvent),
     ContentBlockDelta(ContentBlockDeltaEvent),
     ContentBlockStop(ContentBlockStopEvent),

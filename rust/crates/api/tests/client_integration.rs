@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use api::{
     AnthropicClient, ApiError, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
-    InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent, ToolChoice,
-    ToolDefinition,
+    InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest, OutputContentBlock,
+    StreamEvent, ToolChoice, ToolDefinition,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +24,8 @@ async fn send_message_posts_json_and_parses_response() {
         "\"model\":\"claude-3-7-sonnet-latest\",",
         "\"stop_reason\":\"end_turn\",",
         "\"stop_sequence\":null,",
-        "\"usage\":{\"input_tokens\":12,\"output_tokens\":4}",
+        "\"usage\":{\"input_tokens\":12,\"output_tokens\":4},",
+        "\"request_id\":\"req_body_123\"",
         "}"
     );
     let server = spawn_server(
@@ -43,6 +44,7 @@ async fn send_message_posts_json_and_parses_response() {
 
     assert_eq!(response.id, "msg_test");
     assert_eq!(response.total_tokens(), 16);
+    assert_eq!(response.request_id.as_deref(), Some("req_body_123"));
     assert_eq!(
         response.content,
         vec![OutputContentBlock::Text {
@@ -85,13 +87,20 @@ async fn stream_message_parses_sse_events_with_tool_use() {
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
         "data: [DONE]\n\n"
     );
     let server = spawn_server(
         state.clone(),
-        vec![http_response("200 OK", "text/event-stream", sse)],
+        vec![http_response_with_headers(
+            "200 OK",
+            "text/event-stream",
+            sse,
+            &[("request-id", "req_stream_456")],
+        )],
     )
     .await;
 
@@ -103,6 +112,8 @@ async fn stream_message_parses_sse_events_with_tool_use() {
         .await
         .expect("stream should start");
 
+    assert_eq!(stream.request_id(), Some("req_stream_456"));
+
     let mut events = Vec::new();
     while let Some(event) = stream
         .next_event()
@@ -112,7 +123,7 @@ async fn stream_message_parses_sse_events_with_tool_use() {
         events.push(event);
     }
 
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 6);
     assert!(matches!(events[0], StreamEvent::MessageStart(_)));
     assert!(matches!(
         events[1],
@@ -129,7 +140,22 @@ async fn stream_message_parses_sse_events_with_tool_use() {
         })
     ));
     assert!(matches!(events[3], StreamEvent::ContentBlockStop(_)));
-    assert!(matches!(events[4], StreamEvent::MessageStop(_)));
+    assert!(matches!(
+        events[4],
+        StreamEvent::MessageDelta(MessageDeltaEvent { .. })
+    ));
+    assert!(matches!(events[5], StreamEvent::MessageStop(_)));
+
+    match &events[1] {
+        StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+            content_block: OutputContentBlock::ToolUse { name, input, .. },
+            ..
+        }) => {
+            assert_eq!(name, "get_weather");
+            assert_eq!(input, &json!({}));
+        }
+        other => panic!("expected tool_use block, got {other:?}"),
+    }
 
     let captured = state.lock().await;
     let request = captured.first().expect("server should capture request");
@@ -362,8 +388,22 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
 }
 
 fn http_response(status: &str, content_type: &str, body: &str) -> String {
+    http_response_with_headers(status, content_type, body, &[])
+}
+
+fn http_response_with_headers(
+    status: &str,
+    content_type: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> String {
+    let mut extra_headers = String::new();
+    for (name, value) in headers {
+        use std::fmt::Write as _;
+        write!(&mut extra_headers, "{name}: {value}\r\n").expect("header write should succeed");
+    }
     format!(
-        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
 }
