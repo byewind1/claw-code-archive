@@ -10,7 +10,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("dump-manifests") => dump_manifests(),
         Some("bootstrap-plan") => print_bootstrap_plan(),
-        Some("--help") | Some("-h") => print_help(),
+        Some("--help" | "-h") => print_help(),
         Some(other) => {
             eprintln!("unknown subcommand: {other}");
             print_help();
